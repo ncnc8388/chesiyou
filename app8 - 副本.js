@@ -1,0 +1,910 @@
+const express = require('express');
+const { spawn } = require('child_process');
+const http = require('http');
+const net = require('net');
+const axios = require('axios');
+const { SocksProxyAgent } = require('socks-proxy-agent');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+const app = express();
+const PORT = 9988;
+const SOCKS5_PROXY = 'socks5h://127.0.0.1:10808';
+const USE_PROXY = !!SOCKS5_PROXY && SOCKS5_PROXY !== 'socks5h://127.0.0.1:0';
+const socksAgent = USE_PROXY ? new SocksProxyAgent(SOCKS5_PROXY) : undefined;
+
+// ========== 本地 HTTP→SOCKS5 代理桥 ==========
+// ffmpeg 不支持 SOCKS5 代理，只认 HTTP_PROXY 环境变量/-http_proxy 参数
+// 所以启动一个本地 HTTP 代理，手动通过 net.Socket 走 SOCKS5 协议连接目标
+let localProxyPort = 0;
+let localProxyServer = null;
+
+function socks5Connect(targetHost, targetPort, timeout, callback) {
+  const proxyMatch = SOCKS5_PROXY.match(/^socks5h?:\/\/([^:]+):(\d+)$/);
+  if (!proxyMatch) return callback(new Error('Invalid SOCKS5 proxy'));
+  const [, pxyHost, pxyPortStr] = proxyMatch;
+  const pxyPort = parseInt(pxyPortStr);
+
+  const sock = new net.Socket();
+  sock.setTimeout(timeout || 15000);
+
+  sock.connect(pxyPort, pxyHost, () => {
+    // Step 1: SOCKS5 握手 — 无认证
+    sock.write(Buffer.from([0x05, 0x01, 0x00]));
+  });
+
+  let handshakeBuf = Buffer.alloc(0);
+  let state = 0; // 0=waiting auth, 1=waiting connect
+
+  const onData = (chunk) => {
+    handshakeBuf = Buffer.concat([handshakeBuf, chunk]);
+
+    if (state === 0 && handshakeBuf.length >= 2) {
+      if (handshakeBuf[0] !== 0x05 || handshakeBuf[1] !== 0x00) {
+        sock.destroy();
+        return callback(new Error('SOCKS5 认证失败'));
+      }
+      // Step 2: 发送 CONNECT 请求（域名模式 0x03）
+      const hostBuf = Buffer.from(targetHost, 'utf8');
+      const reqBuf = Buffer.alloc(7 + hostBuf.length);
+      reqBuf[0] = 0x05; reqBuf[1] = 0x01; reqBuf[2] = 0x00; reqBuf[3] = 0x03;
+      reqBuf[4] = hostBuf.length;
+      hostBuf.copy(reqBuf, 5);
+      reqBuf.writeUInt16BE(targetPort, 5 + hostBuf.length);
+      sock.write(reqBuf);
+
+      state = 1;
+      handshakeBuf = Buffer.alloc(0);
+      return;
+    }
+
+    if (state === 1 && handshakeBuf.length >= 10) {
+      if (handshakeBuf[0] !== 0x05 || handshakeBuf[1] !== 0x00) {
+        const codes = ['OK','general','not allowed','network unreachable','host unreachable','refused','TTL expired','command not supported','addr type not supported'];
+        const msg = codes[handshakeBuf[1]] || `code ${handshakeBuf[1]}`;
+        sock.destroy();
+        return callback(new Error(`SOCKS5 连接失败: ${msg}`));
+      }
+      sock.removeListener('data', onData);
+      sock.setTimeout(0);
+      callback(null, sock);
+    }
+  };
+
+  sock.on('data', onData);
+  sock.on('error', (err) => { sock.removeListener('data', onData); callback(err); });
+  sock.on('timeout', () => { sock.removeListener('data', onData); sock.destroy(); callback(new Error('SOCKS5 超时')); });
+}
+
+function initProxyBridge() {
+  return new Promise((resolve, reject) => {
+    if (localProxyServer) return resolve(localProxyPort);
+
+    localProxyServer = http.createServer();
+
+    // ⚡ CONNECT 隧道：ffmpeg 通过 HTTP 代理连 manifest.googlevideo.com
+    localProxyServer.on('connect', (req, clientSocket, head) => {
+    const [host, portStr] = req.url.split(':');
+    const targetPort = parseInt(portStr) || 443;
+
+    log(`🔌 CONNECT 隧道: ${host}:${targetPort}`);
+
+    socks5Connect(host, targetPort, 30000, (err, remoteSocket) => {
+      if (err) {
+        logError(`CONNECT 失败 ${host}:${targetPort}: ${err.message}`);
+        try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch (e) {}
+        return;
+      }
+
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length > 0) remoteSocket.write(head);
+
+      remoteSocket.on('error', () => {});
+      clientSocket.on('error', () => {});
+      remoteSocket.pipe(clientSocket);
+      clientSocket.pipe(remoteSocket);
+    });
+  });
+
+  // 普通 HTTP 请求 → 通过 SOCKS5
+  localProxyServer.on('request', (req, res) => {
+    const targetHost = req.headers.host?.split(':')[0] || 'localhost';
+    const targetPort = parseInt(req.headers.host?.split(':')[1] || '80');
+
+    socks5Connect(targetHost, targetPort, 15000, (err, tunnel) => {
+      if (err) { res.writeHead(502).end(err.message); return; }
+
+      // 构建 HTTP 请求
+      let reqStr = `${req.method} ${req.url} HTTP/1.1\r\n`;
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k !== 'host' && k !== 'connection') reqStr += `${k}: ${v}\r\n`;
+      }
+      reqStr += `Host: ${targetHost}\r\nConnection: close\r\n\r\n`;
+      tunnel.write(reqStr);
+      req.pipe(tunnel);
+
+      // 解析响应
+      let resBuf = Buffer.alloc(0);
+      let headerEnd = -1;
+      tunnel.on('data', (chunk) => {
+        resBuf = Buffer.concat([resBuf, chunk]);
+        if (headerEnd < 0) {
+          const idx = resBuf.indexOf('\r\n\r\n');
+          if (idx >= 0) {
+            headerEnd = idx;
+            const headerStr = resBuf.slice(0, idx).toString();
+            const lines = headerStr.split('\r\n');
+            const statusLine = lines[0];
+            const statusCode = parseInt(statusLine.split(' ')[1]) || 200;
+            const headers = {};
+            for (let i = 1; i < lines.length; i++) {
+              const colon = lines[i].indexOf(':');
+              if (colon > 0) headers[lines[i].slice(0, colon).trim().toLowerCase()] = lines[i].slice(colon + 1).trim();
+            }
+            res.writeHead(statusCode, headers);
+            const body = resBuf.slice(idx + 4);
+            if (body.length > 0) res.write(body);
+            tunnel.pipe(res);
+          }
+        }
+      });
+      tunnel.on('error', () => {});
+    });
+  });
+
+    localProxyServer.listen(0, '127.0.0.1', () => {
+      localProxyPort = localProxyServer.address().port;
+      log(`🔌 HTTP→SOCKS5 代理桥启动: 127.0.0.1:${localProxyPort} → ${SOCKS5_PROXY}`);
+      resolve(localProxyPort);
+    });
+    localProxyServer.on('error', (err) => reject(err));
+  });
+}
+
+function getLocalHttpProxyUrl() {
+  return `http://127.0.0.1:${localProxyPort}`;
+}
+
+const YTDLP_PATH = path.join(__dirname, 'yt-dlp.exe');
+
+const MAX_CONCURRENT = 6;
+let currentConnections = 0;
+
+const videoCache = new Map();
+const sidxCache = new Map(); // format_url → { initRange, indexRange }
+
+function log(msg, ...args) {
+  const ts = new Date().toISOString();
+  console.log(`[${ts}] ${msg}`, ...args);
+}
+
+function logError(msg, ...args) {
+  const ts = new Date().toISOString();
+  console.error(`[${ts}] ❌ ${msg}`, ...args);
+}
+
+async function getVideoInfo(videoId, debug = false) {
+  const cacheKey = `yt_${videoId}`;
+  const cached = videoCache.get(cacheKey);
+
+  if (cached && Date.now() - cached.timestamp < (cached.isLive ? 30000 : 900000)) {
+    if (debug) console.log(`[CACHE] Hit for ${videoId}`);
+    return cached.data;
+  }
+
+  return new Promise((resolve, reject) => {
+    const args = [
+      '--no-warnings',
+      '--no-playlist',
+      '--js-runtime', 'node',
+       '--cookies', 'cookies.txt',
+      '--dump-json',
+      '--socket-timeout', '20',
+      '--extractor-args', 'youtube:player_client=web,default',
+    ];
+
+    if (USE_PROXY) args.push('--proxy', SOCKS5_PROXY);
+    args.push(`https://www.youtube.com/watch?v=${videoId}`);
+
+    const spawnOpts = { timeout: 45000 };
+    if (USE_PROXY) {
+      spawnOpts.env = {
+        ...process.env,
+        HTTP_PROXY: SOCKS5_PROXY,
+        HTTPS_PROXY: SOCKS5_PROXY,
+        http_proxy: SOCKS5_PROXY,
+        https_proxy: SOCKS5_PROXY,
+        ALL_PROXY: SOCKS5_PROXY,
+        all_proxy: SOCKS5_PROXY,
+      };
+    }
+    const ytdlp = spawn(YTDLP_PATH, args, spawnOpts);
+    let stdout = '', stderr = '';
+    const startTime = Date.now();
+
+    ytdlp.stdout.on('data', data => stdout += data.toString());
+    ytdlp.stderr.on('data', data => {
+      const str = data.toString();
+      stderr += str;
+      if (str.includes('ERROR:') || str.includes('Unable to')) {
+        console.warn(`[yt-dlp] ${str.trim()}`);
+      }
+    });
+
+    ytdlp.on('close', code => {
+      const duration = Date.now() - startTime;
+      log(`yt-dlp exit code ${code} in ${duration}ms for ${videoId}`);
+
+      if (code !== 0) {
+        let errorMsg = stderr || 'Unknown error';
+        reject(new Error(`yt-dlp failed (${code}): ${errorMsg.substring(0, 200)}`));
+        return;
+      }
+
+      try {
+        const info = JSON.parse(stdout);
+        const liveFlag = info.is_live || info.was_live;
+
+        videoCache.set(cacheKey, {
+          data: info,
+          timestamp: Date.now(),
+          isLive: liveFlag
+        });
+
+        log(`✅ ${liveFlag ? '🔴 LIVE' : '🎬 VOD'} "${info.title?.substring(0, 40) || 'Unknown'}..."`);
+        resolve(info);
+      } catch (e) {
+        reject(new Error(`JSON parse failed: ${e.message}`));
+      }
+    });
+
+    ytdlp.on('error', err => {
+      reject(new Error(`yt-dlp spawn error: ${err.message}`));
+    });
+  });
+}
+
+function isLive(info) {
+  return info.is_live || info.was_live ||
+    (info.formats && info.formats.some(f =>
+      f.format_note?.toLowerCase().includes('live') ||
+      f.protocol?.includes('live')
+    ));
+}
+
+// ISOBMFF 盒子解析：在 buffer 中递归查找指定类型的盒子
+function findBox(buffer, targetType, startOffset, endOffset) {
+  let offset = startOffset;
+  endOffset = endOffset || buffer.length;
+  while (offset + 8 <= Math.min(endOffset, buffer.length)) {
+    let size = buffer.readUInt32BE(offset);
+    const type = buffer.toString('ascii', offset + 4, offset + 8);
+
+    if (size === 1) {
+      // 64-bit 扩展大小
+      if (offset + 16 > buffer.length) break;
+      size = Number(buffer.readBigUInt64BE(offset + 8));
+    }
+    if (size < 8 || offset + size > endOffset + 8) break;
+
+    if (type === targetType) return { offset, size };
+
+    // 容器盒子：递归查找
+    const containerTypes = ['moov', 'trak', 'mdia', 'minf', 'stbl', 'mvex', 'udta', 'moof', 'edts', 'dinf'];
+    if (containerTypes.includes(type)) {
+      const found = findBox(buffer, targetType, offset + (size === 1 ? 16 : 8), Math.min(offset + size - 1, endOffset));
+      if (found) return found;
+    }
+
+    offset += (size === 1) ? 16 : (size === 0 ? 8 : size);
+    if (size === 0) break;
+  }
+  return null;
+}
+
+// 获取 MP4 文件的 sidx 盒子位置，用于 DASH SegmentBase
+async function getSidxRanges(formatUrl) {
+  if (sidxCache.has(formatUrl)) return sidxCache.get(formatUrl);
+  try {
+    const response = await axios({
+      url: formatUrl,
+      headers: { 'Range': 'bytes=0-8191', 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.youtube.com/' },
+      httpsAgent: socksAgent,
+      responseType: 'arraybuffer',
+      timeout: 8000,
+    });
+    const buffer = Buffer.from(response.data);
+    const sidx = findBox(buffer, 'sidx', 0);
+    if (sidx && sidx.offset > 0) {
+      const info = {
+        initRange: `0-${sidx.offset - 1}`,
+        indexRange: `${sidx.offset}-${sidx.offset + sidx.size - 1}`,
+      };
+      log(`📐 sidx found @ ${info.indexRange} for format`);
+      sidxCache.set(formatUrl, info);
+      return info;
+    }
+  } catch (e) {
+    // sidx not found or download failed — use SegmentTemplate fallback
+  }
+  sidxCache.set(formatUrl, null);
+  return null;
+}
+
+function selectQuality(formats, qualityParam, isLive, pMode) {
+  const valid = formats.filter(f => f.vcodec !== 'none' && f.height > 0)
+    .sort((a, b) => (b.height || 0) - (a.height || 0));
+  if (valid.length === 0) return [];
+
+  const defaultQualities = {
+    dash: isLive ? 'best' : 'best',
+    hls: isLive ? 720 : 360,
+    vod: isLive ? 720 : 360,
+    auto: isLive ? 720 : 'best'
+  };
+
+  let target = qualityParam || defaultQualities[pMode || 'auto'];
+
+  if (target === 'best' || target === 'all') return valid.slice(0, target === 'all' ? 5 : 1);
+  if (target === 'worst') return [valid[valid.length - 1]];
+
+  const height = parseInt(target);
+  if (isNaN(height)) return [valid[0]];
+
+  const exact = valid.filter(f => f.height === height);
+  if (exact.length > 0) return exact;
+
+  const lower = valid.filter(f => f.height <= height);
+  return lower.length > 0 ? [lower[0]] : [valid[valid.length - 1]];
+}
+
+async function generateDash(info, videoId, isLiveFlag, quality, pMode) {
+  if (isLiveFlag) {
+    const mixed = info.formats.filter(f => f.vcodec !== 'none' && f.acodec !== 'none')
+      .sort((a, b) => (b.height || 0) - (a.height || 0));
+    if (mixed.length === 0) throw new Error('No mixed stream for live');
+
+    const selected = selectQuality(mixed, quality, true, pMode);
+    const reps = selected.map(f => `
+      <Representation id="${f.format_id}" bandwidth="${Math.round((f.tbr || 1000) * 1000)}" codecs="${f.codecs || f.vcodec}" width="${f.width || 1280}" height="${f.height || 720}" frameRate="${f.fps || 30}">
+        <BaseURL>/proxy/${videoId}/${f.format_id}</BaseURL>
+      </Representation>`).join('\n');
+
+    return `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" minimumUpdatePeriod="PT5S" timeShiftBufferDepth="PT300S" profiles="urn:mpeg:dash:profile:isoff-live:2011">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" startWithSAP="1">
+${reps}
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+  }
+
+  // VOD: 获取真实 sidx 字节范围用于 SegmentBase，实现按需分段下载
+  const videos = info.formats.filter(f => f.vcodec !== 'none' && f.acodec === 'none');
+  const audios = info.formats.filter(f => f.acodec !== 'none' && f.vcodec === 'none');
+  if (videos.length === 0) throw new Error('No video stream');
+  if (audios.length === 0) {
+    const mixed = info.formats.find(f => f.vcodec !== 'none' && f.acodec !== 'none');
+    if (!mixed) throw new Error('No audio stream available');
+    audios.push({ ...mixed, format_id: mixed.format_id + '_audio' });
+  }
+
+  const selectedVideos = selectQuality(videos, quality, false, pMode);
+  const selectedAudios = audios.slice(0, 1);
+
+  // 并行获取所有选中格式的真实 sidx 范围
+  const allFormats = [...selectedVideos, ...selectedAudios];
+  const sidxPromises = allFormats.map(async (f) => {
+    if (!f.url) return { f, ranges: null };
+    const ranges = await getSidxRanges(f.url);
+    return { f, ranges };
+  });
+  const sidxResults = await Promise.all(sidxPromises);
+
+  // 构建 Representation（含真实 SegmentBase）
+  const buildRep = (f, prefix, extraAttrs, innerXML = '') => {
+    const result = sidxResults.find(r => r.f === f);
+    const ranges = result?.ranges;
+    const segBase = ranges
+      ? `\n        <SegmentBase indexRange="${ranges.indexRange}">\n          <Initialization range="${ranges.initRange}"/>\n        </SegmentBase>`
+      : '';
+
+    return `      <Representation id="${prefix}${f.format_id}" bandwidth="${Math.round((f.tbr || f.abr || 1000) * 1000)}" codecs="${f.codecs || f.vcodec || f.acodec}"${extraAttrs}>
+${innerXML}        <BaseURL>/proxy/${videoId}/${f.format_id}</BaseURL>${segBase}
+      </Representation>`;
+  };
+
+  const vReps = selectedVideos.map(f =>
+    buildRep(f, 'v', ` width="${f.width}" height="${f.height}" frameRate="${f.fps || 30}"`)
+  ).join('\n');
+
+  const aReps = selectedAudios.map(f =>
+    buildRep(f, 'a', ` audioSamplingRate="${f.asr || 48000}"`,
+      '        <AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="2"/>\n')
+  ).join('\n');
+
+  // 有 sidx → on-demand 分段；无 sidx → full 模式
+  const hasSidx = sidxResults.some(r => r.ranges);
+  const profile = hasSidx
+    ? 'urn:mpeg:dash:profile:isoff-on-demand:2011'
+    : 'urn:mpeg:dash:profile:full:2011';
+
+  const duration = info.duration || 0;
+  return `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT${duration}S" minBufferTime="PT2S" profiles="${profile}">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" startWithSAP="1">
+${vReps}
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="eng">
+${aReps}
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+}
+
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  next();
+});
+
+app.get('/channel', (req, res) => {
+  const handle = req.query.handle;
+  if (!handle) return res.status(400).json({ error: 'Missing handle parameter' });
+
+  const page = parseInt(req.query.page) || 1;
+  const itemsPerPage = 20;
+  const startItem = (page - 1) * itemsPerPage + 1;
+  const endItem = page * itemsPerPage;
+
+  log(`📺 频道解析: ${handle} | 页码: ${page}`);
+
+  const spawnOpts = {};
+  if (USE_PROXY) {
+    spawnOpts.env = {
+      ...process.env,
+      HTTP_PROXY: SOCKS5_PROXY,
+      HTTPS_PROXY: SOCKS5_PROXY,
+      http_proxy: SOCKS5_PROXY,
+      https_proxy: SOCKS5_PROXY,
+      ALL_PROXY: SOCKS5_PROXY,
+      all_proxy: SOCKS5_PROXY,
+    };
+  }
+
+  const ytdlp = spawn(YTDLP_PATH, [
+    '--proxy', SOCKS5_PROXY,
+    '--flat-playlist',
+    '--get-id', '--get-title',
+    '--js-runtime', 'node',
+    '--playlist-start', startItem.toString(),
+    '--playlist-end', endItem.toString(),
+    `https://www.youtube.com/${handle}/videos`
+  ], spawnOpts);
+
+  let output = '';
+  ytdlp.stdout.on('data', data => output += data.toString());
+
+  ytdlp.on('close', () => {
+    const lines = output.trim().split('\n');
+    const videos = [];
+    for (let i = 0; i < lines.length; i += 2) {
+      if (lines[i] && lines[i + 1]) {
+        videos.push({
+          index: startItem + Math.floor(i / 2),
+          title: lines[i],
+          id: lines[i + 1],
+          play_url: `http://${req.headers.host}/play?id=${lines[i + 1]}`
+        });
+      }
+    }
+
+    res.json({
+      handle: handle,
+      current_page: page,
+      total_results: videos.length,
+      results: videos
+    });
+  });
+});
+
+app.get('/play', async (req, res) => {
+  const videoId = req.query.id;
+  const quality = (req.query.quality || '').replace(/p$/, '');
+  const pMode = (req.query.p || 'dash').toLowerCase();
+
+  if (!videoId) return res.status(400).json({ error: 'Missing id' });
+
+  if ((pMode === 'vod' || pMode === 'hls') && currentConnections >= MAX_CONCURRENT) {
+    log(`❌ 并发已满 (${currentConnections}/${MAX_CONCURRENT})`);
+    return res.status(503).json({ error: '服务器达到最大连接数' });
+  }
+
+  try {
+    log(`\n📡 REQUEST: id=${videoId} p=${pMode} quality=${quality || 'default'}`);
+
+    const info = await getVideoInfo(videoId);
+    const isLiveFlag = isLive(info);
+
+    if (pMode === 'dash') {
+      if (isLiveFlag) {
+        return res.status(400).json({
+          error: 'Live stream not supported in DASH mode',
+          tip: 'Use p=hls for live streams'
+        });
+      }
+      log('DASH mode');
+      const content = await generateDash(info, videoId, false, quality, 'dash');
+      res.setHeader('Content-Type', 'application/dash+xml');
+      res.send(content);
+    } else if (pMode === 'vod') {
+      await handleYtdlpStream(req, res, videoId, quality, 720);
+    } else if (pMode === 'hls') {
+      await handleYtdlpStream(req, res, videoId, quality, isLiveFlag ? 720 : 360);
+    } else {
+      res.status(400).json({ error: 'Invalid p parameter. Use: dash/vod/hls' });
+    }
+
+  } catch (err) {
+    logError(`错误: ${err.message}`);
+    if (!res.headersSent) res.status(500).json({ error: err.message });
+  }
+});
+
+function getYtdlpFormatSpec(quality, defaultQuality) {
+  // 非数字画质如 'best', 'worst' 直接透传
+  if (quality && isNaN(parseInt(quality))) {
+    return quality;
+  }
+
+  const targetHeight = parseInt(quality) || parseInt(defaultQuality) || 360;
+  // ≥720p 使用 DASH 分流 (bestvideo+bestaudio)，由 ffmpeg 合流后输出到 stdout
+  // <720p 优先用预合并格式 (18=360p)，无需 ffmpeg 更快
+  if (targetHeight >= 1080) {
+    return 'bestvideo[height<=1080]+bestaudio/bestvideo+bestaudio/best[height<=1080]/best';
+  } else if (targetHeight >= 720) {
+    return 'bestvideo[height<=720]+bestaudio/bestvideo+bestaudio/best[height<=720]/best';
+  } else if (targetHeight >= 480) {
+    return 'bestvideo[height<=480]+bestaudio/18/best[height<=480]/best';
+  } else if (targetHeight >= 360) {
+    return '18/best[height<=360]/best';
+  } else {
+    return `18/best[height<=${targetHeight}]/best`;
+  }
+}
+
+async function handleYtdlpStream(req, res, videoId, quality, defaultQuality) {
+  currentConnections++;
+  const startTime = Date.now();
+  const mode = req.query.p;
+  const streamQuality = quality || defaultQuality;
+
+  log(`🔴 ${mode.toUpperCase()} ${videoId} | 画质: ${streamQuality} | 连接数: ${currentConnections}`);
+
+  try {
+    const info = await getVideoInfo(videoId);
+
+    // 方案 A: 找到预合并格式 + 直链 URL（排除 HLS 协议），通过 Node.js SOCKS5 直接代理
+    const mergedWithUrl = info.formats.filter(f =>
+      f.vcodec !== 'none' && f.acodec !== 'none' && f.url && f.protocol === 'https'
+    ).sort((a, b) => (b.height || 0) - (a.height || 0));
+
+    log(`📊 ${videoId} 预合并直链格式数: ${mergedWithUrl.length} | 总格式数: ${info.formats.length}`);
+
+    // 计算请求的目标画质，用于后续判断直链是否达标
+    const requestedQuality = quality || defaultQuality || 360;
+    const targetH = parseInt(requestedQuality);
+    const needStrictQuality = !isNaN(targetH) && targetH > 360;
+
+    if (mergedWithUrl.length > 0) {
+      let selected;
+      if (quality === 'best' || !quality) {
+        selected = mergedWithUrl[0];
+      } else if (quality === 'worst') {
+        selected = mergedWithUrl[mergedWithUrl.length - 1];
+      } else {
+        selected = mergedWithUrl.find(f => f.height <= targetH) || mergedWithUrl[mergedWithUrl.length - 1];
+      }
+
+      // 如果直链最高画质远低于请求值（如只有360p但请求720p），跳过直链，降级yt-dlp合流
+      if (needStrictQuality && selected && selected.height < targetH && selected.height < 480) {
+        log(`⚠️ ${videoId} 直链仅 ${selected.height}p < 请求 ${targetH}p，降级 yt-dlp DASH合流`);
+        // 不 return，继续走到方案 B
+      } else {
+        log(`📥 ${mode.toUpperCase()} ${videoId} | 直链代理 ${selected.height}p | format_id: ${selected.format_id}`);
+
+        const response = await axios({
+          url: selected.url,
+          method: 'get',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': 'https://www.youtube.com/',
+          },
+          httpsAgent: socksAgent,
+          httpAgent: socksAgent,
+          responseType: 'stream',
+          timeout: 120000,
+          validateStatus: s => s >= 200 && s < 500,
+        });
+
+        res.writeHead(response.status, {
+          'Content-Type': response.headers['content-type'] || 'video/mp4',
+          'Content-Length': response.headers['content-length'] || '',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+          ...(response.headers['content-range'] ? { 'Content-Range': response.headers['content-range'] } : {}),
+          ...(response.headers['accept-ranges'] ? { 'Accept-Ranges': response.headers['accept-ranges'] } : {}),
+        });
+
+        response.data.pipe(res);
+
+        let bytesSent = 0;
+        let streamDone = false;
+        response.data.on('data', chunk => bytesSent += chunk.length);
+        response.data.on('end', () => {
+          streamDone = true;
+          const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+          log(`✅ 完成 ${mode.toUpperCase()} ${videoId} | 时长: ${duration}s | 发送: ${(bytesSent / 1024 / 1024).toFixed(2)}MB`);
+          if (!res.writableEnded) res.end();
+          currentConnections--;
+        });
+
+        res.on('close', () => {
+          response.data.destroy?.();
+          if (!streamDone) {
+            log(`⚠️ 客户端断开 ${mode.toUpperCase()} ${videoId} | 发送: ${(bytesSent / 1024 / 1024).toFixed(2)}MB`);
+            currentConnections--;
+          }
+        });
+
+        return; // 方案 A 成功，直接返回
+      }
+    }
+
+    // 方案 B: 无直链可用（HLS-only 如 DVR 视频）→ 用 yt-dlp + 本地 HTTP 代理桥
+    log(`⚠️ ${videoId} 无直链，使用 yt-dlp + HTTP 代理桥`);
+    await spawnYtdlpWithProxy(req, res, videoId, quality, defaultQuality, startTime, mode);
+
+  } catch (err) {
+    // 如果方案 A 失败，也降级到方案 B
+    if (!res.headersSent) {
+      log(`⚠️ 直链代理失败 (${err.message})，降级到 yt-dlp`);
+      try {
+        await spawnYtdlpWithProxy(req, res, videoId, quality, defaultQuality, startTime, mode);
+      } catch (fallbackErr) {
+        logError(`错误: ${fallbackErr.message}`);
+        if (!res.headersSent) res.status(500).json({ error: fallbackErr.message });
+        currentConnections--;
+      }
+    } else {
+      logError(`代理错误: ${err.message}`);
+      currentConnections--;
+    }
+  }
+}
+
+// 备用方案：通过 yt-dlp + 临时文件 / stdout 管道
+// DASH 合流 (bestvideo+bestaudio) → 下载到临时文件再推流（保证音视频完整）
+// 单流格式 → stdout 直连流式发送
+async function spawnYtdlpWithProxy(req, res, videoId, quality, defaultQuality, startTime, mode) {
+  const streamQuality = quality || defaultQuality;
+  const formatSpec = getYtdlpFormatSpec(quality, defaultQuality);
+  const isDashMerge = formatSpec.includes('+');
+
+  // DASH 合流输出到临时文件（stdout 无法正确合并 video+audio）
+  const tmpFile = isDashMerge ? path.join(os.tmpdir(), `ytdlp-${videoId}-${Date.now()}.mp4`) : null;
+  const outputDest = isDashMerge ? tmpFile : '-';
+
+  const args = [
+    '-f', formatSpec,
+    '-o', outputDest,
+    '--no-warnings',
+    '--no-playlist',
+    '--js-runtime', 'node',
+    '--socket-timeout', '30',
+  ];
+  args.push('--merge-output-format', 'mp4');
+  if (isDashMerge) args.push('--downloader', 'native');
+
+  const spawnEnv = { ...process.env };
+  if (USE_PROXY) {
+    const localProxyUrl = getLocalHttpProxyUrl();
+    args.push('--proxy', SOCKS5_PROXY);
+    // native 下载器走 SOCKS5，ffmpeg 才需要 HTTP 代理桥
+    if (!isDashMerge) {
+      spawnEnv.HTTP_PROXY = localProxyUrl;
+      spawnEnv.HTTPS_PROXY = localProxyUrl;
+      spawnEnv.http_proxy = localProxyUrl;
+      spawnEnv.https_proxy = localProxyUrl;
+      args.push('--downloader-args', `ffmpeg:-http_proxy ${localProxyUrl}`);
+    }
+  }
+  args.push(`https://www.youtube.com/watch?v=${videoId}`);
+
+  log(`执行 yt-dlp: ${args.join(' ')}${isDashMerge ? ' [临时文件]' : ''}`);
+
+  const ytdlp = spawn(YTDLP_PATH, args, { env: spawnEnv, windowsHide: true });
+
+  let bytesSent = 0;
+  let stopped = false;
+
+  const cleanup = (reason) => {
+    if (stopped || ytdlp.killed) return;
+    stopped = true;
+    const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+    const reasonStr = reason ? ` | 原因: ${reason}` : '';
+    log(`🔴 退出 ${mode.toUpperCase()} ${videoId} | 时长: ${duration}s | 发送: ${(bytesSent / 1024 / 1024).toFixed(2)}MB | 连接数: ${currentConnections - 1}${reasonStr}`);
+    ytdlp.kill('SIGKILL');
+    try { spawn('taskkill', ['/pid', ytdlp.pid, '/f', '/t'], { stdio: 'ignore' }); } catch (e) { }
+    if (!res.writableEnded) { try { res.end(); } catch (e) { } }
+    if (tmpFile) { try { fs.unlink(tmpFile, () => {}); } catch (e) { } }
+    currentConnections--;
+  };
+
+  ytdlp.stderr.on('data', data => {
+    const msg = data.toString().trim();
+    if (msg) log(`yt-dlp: ${msg}`);
+  });
+
+  // ── DASH 合流：下载到临时文件 → 合并 → 推流（有音频）──
+  if (isDashMerge) {
+    // 捕获 stdout 用于诊断（native 下载器可能输出到 stdout）
+    ytdlp.stdout.on('data', data => {
+      const msg = data.toString().trim();
+      if (msg) log(`yt-dlp stdout: ${msg}`);
+    });
+
+    ytdlp.on('close', (code, signal) => {
+      if (stopped) return;
+      log(`yt-dlp 进程结束 code=${code} signal=${signal} tmpFile=${tmpFile}`);
+      if (code !== 0 || !fs.existsSync(tmpFile)) {
+        cleanup(`下载失败 (code=${code})`);
+        return;
+      }
+      const stat = fs.statSync(tmpFile);
+      log(`📦 ${videoId} 合并完成 ${(stat.size / 1024 / 1024).toFixed(1)}MB → 推流`);
+
+      res.writeHead(200, {
+        'Content-Type': 'video/mp4',
+        'Content-Length': stat.size,
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-cache',
+        'Accept-Ranges': 'bytes',
+      });
+
+      const fileStream = fs.createReadStream(tmpFile);
+      fileStream.on('data', chunk => bytesSent += chunk.length);
+      fileStream.pipe(res);
+      fileStream.on('end', () => {
+        const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+        log(`✅ ${mode.toUpperCase()} ${videoId} 完成 | ${duration}s | ${(bytesSent / 1024 / 1024).toFixed(1)}MB`);
+        cleanup('下载完成');
+      });
+      fileStream.on('error', err => cleanup(`文件流错误: ${err.message}`));
+    });
+    ytdlp.on('error', err => cleanup(`进程错误: ${err.message}`));
+    req.on('close', () => cleanup('客户端断开'));
+    res.on('close', () => cleanup('响应流关闭'));
+    return;
+  }
+
+  // ── 非 DASH：stdout 直连流式发送 ──
+  res.writeHead(200, {
+    'Content-Type': 'video/mp4',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive',
+    'Transfer-Encoding': 'chunked',
+  });
+
+  ytdlp.stdout.on('data', chunk => bytesSent += chunk.length);
+  ytdlp.stdout.pipe(res);
+
+  req.on('close', () => { if (!res.writableFinished) cleanup('客户端断开'); });
+  res.on('close', () => { if (!res.writableFinished) cleanup('响应流关闭'); });
+
+  ytdlp.on('exit', () => {
+    if (!res.writableEnded) { try { res.end(); } catch (e) { } }
+    cleanup('下载完成');
+  });
+  ytdlp.on('error', err => {
+    logError(`yt-dlp error: ${err.message}`);
+    cleanup(`错误: ${err.message}`);
+  });
+}
+
+app.get('/proxy/:videoId/:formatId', async (req, res) => {
+  const { videoId, formatId } = req.params;
+
+  try {
+    const info = await getVideoInfo(videoId);
+    const format = info.formats.find(f => f.format_id === formatId);
+    if (!format?.url) return res.status(404).send('Format not found');
+
+    const response = await axios({
+      url: format.url,
+      method: 'get',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://www.youtube.com/',
+        ...(req.headers.range ? { 'Range': req.headers.range } : {})
+      },
+      httpsAgent: socksAgent,
+      httpAgent: socksAgent,
+      responseType: 'stream',
+      timeout: 60000,
+      validateStatus: s => s >= 200 && s < 500
+    });
+
+    ['content-type', 'content-length', 'content-range', 'accept-ranges'].forEach(k => {
+      if (response.headers[k]) res.setHeader(k, response.headers[k]);
+    });
+
+    res.status(response.status || (req.headers.range ? 206 : 200));
+    response.data.pipe(res);
+
+    res.on('close', () => response.data.destroy?.());
+
+  } catch (err) {
+    logError(`代理错误: ${err.message}`);
+    if (!res.headersSent) res.status(502).send(err.message);
+  }
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    port: PORT,
+    max_concurrent: MAX_CONCURRENT,
+    current_connections: currentConnections,
+    proxy: USE_PROXY ? SOCKS5_PROXY : 'disabled',
+    cache_size: videoCache.size,
+    yt_dlp: fs.existsSync(YTDLP_PATH) ? '✅' : '❌'
+  });
+});
+
+app.get('/clear-cache', (req, res) => {
+  videoCache.clear();
+  res.json({ ok: true, message: 'Cache cleared' });
+});
+
+// ⚡ 预启动 HTTP→SOCKS5 代理桥（避免后续 lazy init 竞态导致端口为 0）
+initProxyBridge().then(() => {
+app.listen(PORT, '::', () => {
+  console.log(`\n========================================`);
+  console.log(`📺 YouTube 代理服务器 (Port ${PORT})`);
+  console.log(`========================================`);
+  console.log(`✅ yt-dlp: ${YTDLP_PATH}`);
+  console.log(`✅ 无需 cookies`);
+  console.log(``);
+  console.log(`🎯 使用方式：`);
+  console.log(``);
+  console.log(`📱 DASH 点播（猫影视，多画质）：`);
+  console.log(`   http://IP:${PORT}/play?id=VIDEO_ID&p=dash`);
+  console.log(`   http://IP:${PORT}/play?id=VIDEO_ID&quality=1080&p=dash`);
+  console.log(``);
+  console.log(`💾 点播流（yt-dlp，默认360p）：`);
+  console.log(`   http://IP:${PORT}/play?id=VIDEO_ID&p=vod`);
+  console.log(`   http://IP:${PORT}/play?id=VIDEO_ID&quality=720&p=vod`);
+  console.log(``);
+  console.log(`🔴 直播流（yt-dlp，默认720p）：`);
+  console.log(`   http://IP:${PORT}/play?id=LIVE_ID&p=hls`);
+  console.log(`   http://IP:${PORT}/play?id=LIVE_ID&quality=1080&p=hls`);
+  console.log(``);
+  console.log(`📺 频道解析：`);
+  console.log(`   http://IP:${PORT}/channel?handle=@频道名`);
+  console.log(``);
+  console.log(`🔧 调试：`);
+  console.log(`   /health      - 诊断`);
+  console.log(`   /clear-cache - 清除缓存`);
+  console.log(``);
+  console.log(`💡 最大并发: ${MAX_CONCURRENT} (仅 vod/hls 模式)`);
+  console.log(`========================================\n`);
+});
+}).catch(err => {
+  console.error('❌ 代理桥启动失败:', err.message);
+  process.exit(1);
+});
